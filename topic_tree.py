@@ -48,11 +48,9 @@ class TopicTree:
     def lock(self):
         return self._lock
 
-    def add_message(self, topic, payload, retain=False, dirty_set=None):
+    def add_message(self, topic, payload, retain=False):
         with self._lock:
             path = self._add_message_unlocked(topic, payload, retain)
-            if dirty_set is not None:
-                dirty_set.add(path)
             return path
 
     def _add_message_unlocked(self, topic, payload, retain=False):
@@ -97,18 +95,24 @@ class TopicTree:
                 last = i == len(node.children) - 1
                 self._flatten(child, 0, last, rows, [])
             return
+
+        children_msg_count = sum(c.message_count for c in node.children.values())
+        own_message_count = node.message_count - children_msg_count
         row = {
-            "node": node,
             "depth": depth,
             "is_last": is_last_sibling,
             "segment": node.segment,
             "path": node.path(),
             "message_count": node.message_count,
+            "own_message_count": own_message_count,
             "retained_message_count": node.retained_message_count,
             "expanded": node.expanded,
             "has_children": bool(node.children),
             "highlight_until": node.highlight_until,
             "ancestors_last": ancestors_last,
+            "last_payload": node.last_payload,
+            "last_update_time": node.last_update_time,
+            "descendant_count": node.descendant_count(),
         }
         rows.append(row)
         if not node.expanded:
@@ -118,46 +122,44 @@ class TopicTree:
         for i, (_, child) in enumerate(children):
             self._flatten(child, depth + 1, i == len(children) - 1, rows, new_ancestors_last)
 
-    def get_node_by_row_index(self, index):
-        rows = self.get_display_rows()
-        if 0 <= index < len(rows):
-            return rows[index]["node"]
-        return None
-    
-    def get_parent_row_index(self, row_index):
+    def _get_node_by_path(self, path):
+        parts = [p for p in path.split("/") if p]
+        node = self._root
+        for seg in parts:
+            if seg not in node.children:
+                return None
+            node = node.children[seg]
+        return node
+
+    def get_parent_row_index(self, row_index, rows):
         """Find the row index of the parent node, or -1 if not found."""
-        rows = self.get_display_rows()
-        if row_index <= 0 or row_index >= len(rows):
+        if not rows or row_index <= 0 or row_index >= len(rows):
             return -1
-        
-        current_node = rows[row_index]["node"]
-        parent_node = current_node.parent
-        
-        # If no parent or it's the root, not found
-        if not parent_node or parent_node is self._root:
-            return -1
-        
-        # Find parent by iterating backwards from current position
-        parent_depth = rows[row_index]["depth"] - 1
+
+        current_depth = rows[row_index]["depth"]
+        if current_depth == 0:
+            return -1  # Root-level nodes have no visible parent
+
+        # The parent is the first node found when searching backwards with a lesser depth.
         for i in range(row_index - 1, -1, -1):
-            if rows[i]["depth"] == parent_depth and rows[i]["node"] is parent_node:
+            if rows[i]["depth"] < current_depth:
                 return i
         return -1
 
-    def expand(self, row_index):
-        node = self.get_node_by_row_index(row_index)
+    def expand(self, path):
+        node = self._get_node_by_path(path)
         if node and node.children:
             with self._lock:
                 node.expanded = True
 
-    def collapse(self, row_index):
-        node = self.get_node_by_row_index(row_index)
+    def collapse(self, path):
+        node = self._get_node_by_path(path)
         if node:
             with self._lock:
                 node.expanded = False
 
-    def toggle_expand(self, row_index):
-        node = self.get_node_by_row_index(row_index)
+    def toggle_expand(self, path):
+        node = self._get_node_by_path(path)
         if not node:
             return
         with self._lock:

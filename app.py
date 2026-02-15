@@ -5,6 +5,7 @@ processing thread, incremental redraw.
 import threading
 import time
 import logging
+import copy
 
 import curses
 
@@ -44,7 +45,7 @@ KEY_TAB = 9
 KEY_BACKTAB = 353
 
 
-def run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, dirty_set, stop_event, app_version):
+def run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, stop_event, app_version):
     logging.info("Entering run_connected_ui")
     try:
         init_colors()
@@ -93,11 +94,12 @@ def run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, dirty_set, stop
             
             stdscr.timeout(max(1, int(1000 * FRAME_DURATION_SEC)))
             tree_content_rows = max(0, tree_panel_rows(stdscr) - 2)
-            ch = stdscr.getch()
             
-            # Get display rows once per frame to avoid multiple lock acquisitions
+            # Get a snapshot of the display rows to work with for this frame
             with topic_tree.lock():
-                display_rows = topic_tree.get_display_rows(hold_lock=True)
+                display_rows = copy.deepcopy(topic_tree.get_display_rows(hold_lock=True))
+            
+            ch = stdscr.getch()
             
             if ch != -1:
                 if ch == 27 or ch == curses.KEY_F10:
@@ -127,7 +129,7 @@ def run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, dirty_set, stop
                     status_message = "Published to " + publish_topic.strip()
                 
                 # Tree panel navigation
-                elif focus_panel == FOCUS_TREE:
+                elif focus_panel == FOCUS_TREE and display_rows:
                     if ch == curses.KEY_UP and selected_row > 0:
                         selected_row -= 1
                         if selected_row < scroll_offset:
@@ -141,27 +143,22 @@ def run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, dirty_set, stop
                                     scroll_offset + max(1, int(tree_content_rows * HALF_PAGE_FRACTION)),
                                 )
                     elif ch == curses.KEY_ENTER or ch == ord("\n") or ch == ord("\r"):
-                        selected_node = topic_tree.get_node_by_row_index(selected_row)
-                        # If current node is expanded and has children, collapse it
-                        if selected_node and selected_node.children and selected_node.expanded:
-                            topic_tree.collapse(selected_row)
+                        selected_node_data = display_rows[selected_row]
+                        if selected_node_data["has_children"] and selected_node_data["expanded"]:
+                            topic_tree.collapse(selected_node_data["path"])
                         else:
-                            # Otherwise, expand it
-                            topic_tree.expand(selected_row)
+                            topic_tree.expand(selected_node_data["path"])
                     elif ch == curses.KEY_RIGHT:
-                        topic_tree.expand(selected_row)
+                        topic_tree.expand(display_rows[selected_row]["path"])
                     elif ch == curses.KEY_LEFT:
-                        display_rows = topic_tree.get_display_rows()
-                        selected_node = topic_tree.get_node_by_row_index(selected_row)
-                        # If current node is expanded and has children, collapse it
-                        if selected_node and selected_node.children and selected_node.expanded:
-                            topic_tree.collapse(selected_row)
+                        selected_node_data = display_rows[selected_row]
+                        if selected_node_data["has_children"] and selected_node_data["expanded"]:
+                            topic_tree.collapse(selected_node_data["path"])
                         else:
-                            # Otherwise, move to parent and collapse it
-                            parent_row = topic_tree.get_parent_row_index(selected_row)
+                            parent_row = topic_tree.get_parent_row_index(selected_row, display_rows)
                             if parent_row >= 0:
                                 selected_row = parent_row
-                                topic_tree.collapse(parent_row)
+                                topic_tree.collapse(display_rows[parent_row]["path"])
                                 if selected_row < scroll_offset:
                                     scroll_offset = max(0, scroll_offset - max(1, int(tree_content_rows * HALF_PAGE_FRACTION)))
                 
@@ -209,9 +206,6 @@ def run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, dirty_set, stop
                             mqtt_client.publish(publish_topic.strip(), publish_payload)
                             status_message = "Published to " + publish_topic.strip()
             
-            # Update dirty set and skip re-locking since we already have display_rows
-            dirty_snapshot = set(dirty_set)
-            dirty_set.clear()
             if selected_row >= len(display_rows) and display_rows:
                 selected_row = len(display_rows) - 1
             scroll_offset = min(scroll_offset, max(0, len(display_rows) - tree_content_rows))
@@ -219,16 +213,16 @@ def run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, dirty_set, stop
             draw_title_bar(stdscr, "MQTT Scout", app_version)
 
             try:
-                draw_tree_panel(stdscr, topic_tree, scroll_offset, selected_row, focus_panel == FOCUS_TREE, dirty_snapshot)
+                draw_tree_panel(stdscr, display_rows, scroll_offset, selected_row, focus_panel == FOCUS_TREE)
             except Exception as e:
                 logging.error(f"Error in draw_tree_panel: {e}", exc_info=True)
                 raise
             
+            selected_node_data = display_rows[selected_row] if display_rows else None
             try:
                 draw_right_panel(
                     stdscr,
-                    topic_tree,
-                    selected_row,
+                    selected_node_data,
                     publish_topic,
                     publish_payload,
                     focus_panel,
@@ -296,11 +290,10 @@ def main(stdscr, connect_host=None, connect_port=1883, connect_username=None, co
         
         msg_queue = create_message_queue()
         topic_tree = TopicTree()
-        dirty_set = set()
         stop_event = threading.Event()
         proc_thread = threading.Thread(
             target=run_processing_loop,
-            args=(msg_queue, topic_tree, dirty_set, stop_event),
+            args=(msg_queue, topic_tree, stop_event),
             daemon=True,
         )
         proc_thread.start()
@@ -322,7 +315,7 @@ def main(stdscr, connect_host=None, connect_port=1883, connect_username=None, co
             stdscr.refresh()
             
             if mqtt_client._connected.wait(timeout=5.0):
-                ui_error = run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, dirty_set, stop_event, app_version)
+                ui_error = run_connected_ui(stdscr, mqtt_client, msg_queue, topic_tree, stop_event, app_version)
                 if ui_error:
                     disconnect_reason = f"UI error: {ui_error}"
                 elif not mqtt_client.is_connected():
